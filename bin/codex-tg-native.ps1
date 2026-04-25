@@ -49,7 +49,7 @@ try {
     Start-Sleep -Milliseconds 250
   }
 
-  codex --remote ws://127.0.0.1:17873
+  codex --remote ws://127.0.0.1:17873 @args
 }
 finally {
   Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue

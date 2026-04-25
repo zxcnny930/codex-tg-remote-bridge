@@ -1,0 +1,28 @@
+{
+  "name": "codex-tg-remote-bridge",
+  "version": "0.1.0",
+  "description": "Bridge Telegram messages into a native Codex remote CLI session through the Codex app-server protocol.",
+  "type": "module",
+  "main": "src/codex-tg-remote-proxy.mjs",
+  "scripts": {
+    "check": "node --check src/codex-tg-remote-proxy.mjs",
+    "start": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./bin/codex-tg-native.ps1",
+    "start:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./bin/codex-tg-native.ps1",
+    "start:linux": "bash ./bin/codex-tg-native.sh",
+    "stop": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./bin/codex-tg-proxy-stop.ps1",
+    "stop:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./bin/codex-tg-proxy-stop.ps1",
+    "stop:linux": "bash ./bin/codex-tg-proxy-stop.sh"
+  },
+  "keywords": [
+    "codex",
+    "telegram",
+    "bridge",
+    "remote",
+    "app-server",
+    "mcp"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "ws": "^8.18.3"
+  }
+}

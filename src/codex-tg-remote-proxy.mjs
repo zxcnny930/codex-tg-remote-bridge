@@ -1,32 +1,76 @@
-import { appendFile, mkdir, writeFile, rm } from "node:fs/promises";
+﻿import { appendFile, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-
-const require = createRequire(import.meta.url);
-const { WebSocketServer, WebSocket } = require("ws");
+import { createServer } from "node:net";
 
 const HOME = homedir();
+
+function loadWs() {
+  const candidates = [
+    process.env.CODEX_TG_WS_REQUIRE_FROM,
+    join(process.cwd(), "package.json"),
+    "F:\\AI\\npm_global\\node_modules\\@google\\gemini-cli\\package.json",
+    "F:\\AI\\npm_global\\node_modules\\@byreal-io\\byreal-cli\\package.json"
+  ].filter(Boolean);
+
+  const errors = [];
+  for (const candidate of candidates) {
+    try {
+      return createRequire(candidate)("ws");
+    } catch (error) {
+      errors.push(`${candidate}: ${error?.code || error?.message || String(error)}`);
+    }
+  }
+
+  throw new Error(`Cannot load ws module. Tried: ${errors.join("; ")}`);
+}
+
+const { WebSocketServer, WebSocket } = loadWs();
 const STATE_DIR = join(HOME, ".codex", "telegram-claude-channel");
 const LOG_PATH = join(STATE_DIR, "remote-proxy.log");
 const PID_PATH = join(STATE_DIR, "remote-proxy.pid");
 const READY_PATH = join(STATE_DIR, "remote-proxy.ready");
 const PLUGIN_ROOT = process.env.TELEGRAM_PLUGIN_ROOT ||
   join(HOME, ".codex", "claude-plugins-official", "external_plugins", "telegram");
-const CODEX_JS = process.env.CODEX_JS || "";
-const CODEX_BIN = process.env.CODEX_BIN || (process.platform === "win32" ? "codex.cmd" : "codex");
+const CODEX_JS = process.env.CODEX_JS || "F:\\AI\\npm_global\\node_modules\\@openai\\codex\\bin\\codex.js";
 const FRONT_PORT = Number(process.env.CODEX_TG_PROXY_PORT || 17873);
-const BACK_PORT = Number(process.env.CODEX_TG_BACKEND_PORT || 17874);
+const BACK_PORT_START = Number(process.env.CODEX_TG_BACKEND_PORT || 17874);
 const FRONT_URL = `ws://127.0.0.1:${FRONT_PORT}`;
-const BACK_URL = `ws://127.0.0.1:${BACK_PORT}`;
 const CODEX_CWD = process.env.CODEX_TG_CWD || process.cwd();
 const CODEX_MODEL = process.env.CODEX_TG_MODEL || "gpt-5.5";
 
 await mkdir(STATE_DIR, { recursive: true });
 await rm(READY_PATH, { force: true }).catch(() => {});
 await writeFile(PID_PATH, String(process.pid), "utf8");
+
+async function canListen(port) {
+  return await new Promise((resolve) => {
+    const server = createServer();
+    server.once("error", () => resolve(false));
+    server.once("listening", () => {
+      server.close(() => resolve(true));
+    });
+    server.listen(port, "127.0.0.1");
+  });
+}
+
+async function pickBackendPort(startPort) {
+  if (process.env.CODEX_TG_BACKEND_PORT) {
+    if (await canListen(startPort)) return startPort;
+    throw new Error(`CODEX_TG_BACKEND_PORT ${startPort} is already in use`);
+  }
+  for (let port = startPort; port < startPort + 50; port++) {
+    if (await canListen(port)) return port;
+  }
+  throw new Error(`No available Codex TG backend port in ${startPort}-${startPort + 49}`);
+}
+
+const BACK_PORT = await pickBackendPort(BACK_PORT_START);
+const BACK_URL = `ws://127.0.0.1:${BACK_PORT}`;
 
 let activeThreadId = null;
 let activeThreadSource = null;
@@ -73,12 +117,9 @@ function extractAgentTextFromTurn(turn) {
 }
 
 function startAppServer() {
-  const command = CODEX_JS ? process.execPath : CODEX_BIN;
-  const args = CODEX_JS ? [CODEX_JS, "app-server", "--listen", BACK_URL] : ["app-server", "--listen", BACK_URL];
-  const child = spawn(command, args, {
+  const child = spawn(process.execPath, [CODEX_JS, "app-server", "--listen", BACK_URL], {
     cwd: CODEX_CWD,
     windowsHide: true,
-    shell: !CODEX_JS && process.platform === "win32",
     stdio: ["ignore", "pipe", "pipe"]
   });
   child.stdout.on("data", (chunk) => log("app-server stdout", { text: chunk.toString().trim() }).catch(() => {}));
@@ -160,10 +201,7 @@ class AppServerClient extends EventEmitter {
 
   handleNotification(message) {
     const params = message.params || {};
-    if (message.method === "thread/started") {
-      rememberThread(params.thread?.id, "control-notification");
-    } else if (message.method === "turn/started") {
-      rememberThread(params.threadId, "control-turn-started");
+    if (message.method === "turn/started") {
       this.observeTurnStarted(params, "control");
     } else if (message.method === "item/completed") {
       this.observeItemCompleted(params, "control");
@@ -200,7 +238,6 @@ class AppServerClient extends EventEmitter {
       if (waiter.threadId !== params.threadId) continue;
       if (waiter.turnId && waiter.turnId !== params.turnId) continue;
       waiter.turnId ||= params.turnId;
-      waiter.text += params.delta || "";
       log("observed agent delta", {
         source,
         threadId: params.threadId,
@@ -217,7 +254,7 @@ class AppServerClient extends EventEmitter {
       if (waiter.threadId !== params.threadId) continue;
       if (waiter.turnId && waiter.turnId !== params.turnId) continue;
       waiter.turnId ||= params.turnId;
-      if (!waiter.text.trim()) waiter.text = item.text;
+      waiter.text = item.text;
       log("observed agent item completed", {
         source,
         threadId: params.threadId,
@@ -234,7 +271,7 @@ class AppServerClient extends EventEmitter {
       waiter.turnId ||= params.turn?.id;
       this.turnWaiters.delete(waiter);
       const turnText = extractAgentTextFromTurn(params.turn);
-      const text = (waiter.text.trim() || turnText).trim();
+      const text = (turnText || waiter.text).trim();
       log("observed turn completed", {
         source,
         threadId: params.threadId,
@@ -269,7 +306,7 @@ class AppServerClient extends EventEmitter {
     waiter.turnId ||= result?.turn?.id || null;
     if (result?.turn?.status === "completed" || result?.turn?.status === "failed") {
       this.turnWaiters.delete(waiter);
-      return { text: (waiter.text.trim() || extractAgentTextFromTurn(result.turn)).trim(), turn: result.turn };
+      return { text: (extractAgentTextFromTurn(result.turn) || waiter.text).trim(), turn: result.turn };
     }
 
     const timeout = new Promise((_, reject) => {
@@ -400,12 +437,10 @@ function startProxyServer() {
           if (["thread/start", "thread/resume", "thread/fork"].includes(method)) {
             rememberThread(message.result?.thread?.id, `tui-${method}`);
           }
-        } else if (message.method === "thread/started") {
-          rememberThread(message.params?.thread?.id, "tui-notification");
-        } else if (message.method === "turn/started") {
-          rememberThread(message.params?.threadId, "tui-turn-started");
         }
-        control.observeNotification(message, "tui");
+        if (message.method !== undefined && message.id === undefined) {
+          control?.observeNotification(message, "tui");
+        }
       } catch {}
       if (client.readyState === WebSocket.OPEN) client.send(raw);
     });
@@ -432,30 +467,31 @@ const telegram = new TelegramPlugin(async (params) => {
   const meta = params?.meta ?? {};
   const chatId = String(meta.chat_id || "");
   const replyTo = meta.message_id ? String(meta.message_id) : undefined;
+  const targetThreadId = activeThreadId;
   await log("telegram inbound", {
-    activeThreadId,
+    activeThreadId: targetThreadId,
     chatId,
     replyTo: replyTo || null,
     preview: content.slice(0, 200)
   });
 
-  if (!activeThreadId) {
+  if (!targetThreadId) {
     if (chatId) {
-      await telegram.reply(chatId, "Codex remote CLI 還沒有 active thread。請先在本機 Codex CLI 輸入一則訊息，或開新 session 後再發 Telegram。", replyTo);
+      await telegram.reply(chatId, "Codex remote CLI has no active thread yet. Start or focus a Codex CLI session, then send Telegram again.", replyTo);
     }
     return;
   }
 
   const input = channelText(content, meta);
   try {
-    const result = await control.startTurn(activeThreadId, input);
-    const reply = result.text || "已送進 Codex thread，但這回合沒有文字回覆。";
+    const result = await control.startTurn(targetThreadId, input);
+    const reply = result.text || "Codex thread completed without a text reply.";
     if (chatId) await telegram.reply(chatId, reply.slice(0, 3500), replyTo);
-    await log("telegram turn completed", { activeThreadId, chars: reply.length });
+    await log("telegram turn completed", { activeThreadId: targetThreadId, chars: reply.length });
   } catch (error) {
     const text = `Codex remote turn failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 3500);
     if (chatId) await telegram.reply(chatId, text, replyTo).catch(() => {});
-    await log("telegram turn failed", { activeThreadId, error: String(error.stack || error) });
+    await log("telegram turn failed", { activeThreadId: targetThreadId, error: String(error.stack || error) });
   }
 });
 await telegram.initialize();
